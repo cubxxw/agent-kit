@@ -532,10 +532,14 @@ def prepared_build_root(name):
     """Allocate cached app copies; configured external storage fails closed."""
     validate_project_name(name)
     settings = Path.home() / ".config/agent-qa/storage.json"
-    if not os.path.lexists(settings):
+    try:
+        settings.lstat()
+    except FileNotFoundError:
         root = Path.home() / ".local/share/agent-qa/builds" / name / str(uuid.uuid4())
         root.mkdir(mode=0o700, parents=True)
         return root
+    except OSError as failure:
+        raise QAError("prepared app storage settings could not be inspected") from failure
     try:
         fd = os.open(settings, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:

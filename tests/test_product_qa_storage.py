@@ -29,6 +29,24 @@ class PreparedBuildStorageTests(unittest.TestCase):
         with patch.object(self.qa.subprocess,'run') as guard:
             root=self.qa.prepared_build_root('tormie')
         self.assertEqual(root.parent,self.home/'.local/share/agent-qa/builds/tormie');self.assertTrue(root.is_dir());guard.assert_not_called()
+    def test_inaccessible_existing_settings_never_fall_back(self):
+        self.configure()
+        original_lstat = os.lstat
+        original_stat = os.stat
+        def denied(path, *args, **kwargs):
+            if Path(path) == self.settings:
+                raise PermissionError('settings metadata denied')
+            return original_lstat(path, *args, **kwargs)
+        def denied_stat(path, *args, **kwargs):
+            if Path(path) == self.settings:
+                raise PermissionError('settings metadata denied')
+            return original_stat(path, *args, **kwargs)
+        with patch.object(self.qa.os, 'lstat', side_effect=denied), patch.object(self.qa.os, 'stat', side_effect=denied_stat), patch.object(self.qa.subprocess, 'run') as guard:
+            with self.assertRaises(self.qa.QAError):
+                self.qa.prepared_build_root('tormie')
+            guard.assert_not_called()
+        self.assertFalse((self.home/'.local/share/agent-qa/builds').exists())
+        self.assertFalse((self.private/'Caches').exists())
     def test_configured_cache_is_external_and_profile_is_unchanged(self):
         self.configure();profile=self.settings.with_name('projects.json');profile.write_text('untouched-profile')
         with patch.object(self.qa.subprocess,'run',return_value=self.result()) as guard:
