@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import struct
+import stat
 import sys
 import time
 import uuid
@@ -527,6 +528,72 @@ def read_entitlements(app):
     except (plistlib.InvalidFileException, ValueError): return {}
 
 
+def prepared_build_root(name):
+    """Allocate cached app copies; configured external storage fails closed."""
+    validate_project_name(name)
+    settings = Path.home() / ".config/agent-qa/storage.json"
+    try:
+        settings.lstat()
+    except FileNotFoundError:
+        root = Path.home() / ".local/share/agent-qa/builds" / name / str(uuid.uuid4())
+        root.mkdir(mode=0o700, parents=True)
+        return root
+    except OSError as failure:
+        raise QAError("prepared app storage settings could not be inspected") from failure
+    try:
+        fd = os.open(settings, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                    or metadata.st_mode & 0o077 or metadata.st_nlink != 1 or metadata.st_size > 16384):
+                raise QAError("prepared app storage settings must be a private owned regular file")
+            data = source.read(16385)
+        if len(data) > 16384:
+            raise QAError("prepared app storage settings are too large")
+        config = json.loads(data)
+        if not isinstance(config, dict) or set(config) != {"version", "private_root", "volume_uuid"} or type(config["version"]) is not int or config["version"] != 1:
+            raise QAError("unsupported prepared app storage settings")
+        if not isinstance(config["private_root"], str) or not isinstance(config["volume_uuid"], str):
+            raise QAError("prepared app storage identity is invalid")
+        root = Path(config["private_root"])
+        if not root.is_absolute():
+            raise QAError("prepared app storage needs an absolute private root")
+        expected_uuid = str(uuid.UUID(config["volume_uuid"]))
+    except (OSError, ValueError, TypeError) as failure:
+        raise QAError("prepared app storage settings could not be verified") from failure
+    guard = Path.home() / ".local/bin/dev-archive-store"
+    try:
+        checked = subprocess.run([sys.executable, str(guard), "check"], capture_output=True, text=True, timeout=20)
+        if checked.returncode:
+            raise QAError("prepared app storage unavailable; existing app and profile are unchanged")
+        info = json.loads(checked.stdout)
+        if (not isinstance(info, dict) or info.get("privateRoot") != str(root)
+                or not isinstance(info.get("volumeUUID"), str)
+                or str(uuid.UUID(info["volumeUUID"])) != expected_uuid
+                or info.get("encrypted") is not True or info.get("ownersEnabled") is not True):
+            raise QAError("prepared app storage identity differs from the registered private volume")
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as failure:
+        raise QAError("prepared app storage could not be verified") from failure
+    if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+        raise QAError("prepared app storage root is unavailable")
+    volume = root.stat().st_dev
+    for component in ("Caches", "agent-qa-builds", name):
+        root = root / component
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        metadata = root.lstat()
+        if (root.is_symlink() or not stat.S_ISDIR(metadata.st_mode) or root.resolve() != root
+                or metadata.st_dev != volume or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022):
+            raise QAError("prepared app cache path is not an owned directory on the verified volume")
+    target = root / str(uuid.uuid4())
+    target.mkdir(mode=0o700)
+    if target.is_symlink() or target.resolve() != target or target.stat().st_dev != volume:
+        raise QAError("prepared app cache allocation changed")
+    return target
+
+
 def prepare_build(config, config_path, name, source_app, reviewed_origin):
     validate_project_name(name)
     p = config["projects"][name]
@@ -548,8 +615,7 @@ def prepare_build(config, config_path, name, source_app, reviewed_origin):
     if not isinstance(identifier, str) or not (identifier == p["bundle_id"] or identifier.endswith("." + p["bundle_id"])) or identifier not in linked.get("keychain-access-groups", []):
         raise QAError("source needs linked simulator keychain entitlements; use agent-qa build with the reviewed project")
     with SharedLock(config.get("lock_file", "/tmp/ios-automation.xcodebuild.lock"), p["simulator_id"], config.get("allow_other_simulator_tests", False)):
-        root = Path.home() / ".local/share/agent-qa/builds" / name / str(uuid.uuid4())
-        root.mkdir(mode=0o700, parents=True)
+        root = prepared_build_root(name)
         target = root / source_app.name
         shutil.copytree(source_app, target, symlinks=True)
         for path in target.rglob("*"):
